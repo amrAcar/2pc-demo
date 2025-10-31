@@ -1,0 +1,58 @@
+version: '3.8'
+
+services:
+  coordinator:
+    build: .
+    command: python coordinator/main.py
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONPATH=/app
+    volumes:
+      - .:/app
+    depends_on:
+      - inventory
+      - payment
+      - shipping
+    networks:
+      - 2pc-network
+
+  inventory:
+    build: .
+    command: python inventory_service/main.py
+    ports:
+      - "8001:8001"
+    environment:
+      - PYTHONPATH=/app
+    volumes:
+      - .:/app
+    networks:
+      - 2pc-network
+
+  payment:
+    build: .
+    command: python payment_service/main.py
+    ports:
+      - "8002:8002"
+    environment:
+      - PYTHONPATH=/app
+    volumes:
+      - .:/app
+    networks:
+      - 2pc-network
+
+  shipping:
+    build: .
+    command: python shipping_service/main.py
+    ports:
+      - "8003:8003"
+    environment:
+      - PYTHONPATH=/app
+    volumes:
+      - .:/app
+    networks:
+      - 2pc-network
+
+networks:
+  2pc-network:
+    driver: bridge

@@ -1,0 +1,20 @@
+# FastAPI and async HTTP server
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+
+# HTTP client for service-to-service communication
+httpx==0.25.2
+
+# Data validation and serialization
+pydantic==2.5.0
+
+# Async support
+asyncio-mqtt==0.13.0
+
+# Development and testing
+pytest==7.4.3
+pytest-asyncio==0.21.1
+requests==2.31.0
+
+# Logging and monitoring
+structlog==23.2.0

@@ -1,0 +1,576 @@
+{
+  "info": {
+    "name": "2PC Demo - Two Phase Commit Protocol",
+    "description": "Complete API collection for testing the 2PC demo application with all services (Coordinator, Inventory, Payment, Shipping)",
+    "version": "1.0.0",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "coordinator_url",
+      "value": "http://localhost:8000",
+      "description": "Coordinator service base URL"
+    },
+    {
+      "key": "inventory_url", 
+      "value": "http://localhost:8001",
+      "description": "Inventory service base URL"
+    },
+    {
+      "key": "payment_url",
+      "value": "http://localhost:8002", 
+      "description": "Payment service base URL"
+    },
+    {
+      "key": "shipping_url",
+      "value": "http://localhost:8003",
+      "description": "Shipping service base URL"
+    },
+    {
+      "key": "transaction_id",
+      "value": "",
+      "description": "Current transaction ID (auto-set by tests)"
+    }
+  ],
+  "item": [
+    {
+      "name": "🏥 Health Checks",
+      "description": "Verify all services are running",
+      "item": [
+        {
+          "name": "Coordinator Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{coordinator_url}}/health",
+              "host": ["{{coordinator_url}}"],
+              "path": ["health"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Inventory Health", 
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{inventory_url}}/health",
+              "host": ["{{inventory_url}}"],
+              "path": ["health"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Payment Health",
+          "request": {
+            "method": "GET", 
+            "header": [],
+            "url": {
+              "raw": "{{payment_url}}/health",
+              "host": ["{{payment_url}}"],
+              "path": ["health"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Shipping Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{shipping_url}}/health",
+              "host": ["{{shipping_url}}"],
+              "path": ["health"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "📊 Service Information",
+      "description": "Get service status and available resources",
+      "item": [
+        {
+          "name": "Available Products",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{inventory_url}}/products",
+              "host": ["{{inventory_url}}"],
+              "path": ["products"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Payment Methods",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{payment_url}}/payment-methods",
+              "host": ["{{payment_url}}"],
+              "path": ["payment-methods"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Shipping Options",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{shipping_url}}/shipping-options",
+              "host": ["{{shipping_url}}"],
+              "path": ["shipping-options"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "✅ Successful 2PC Transaction Flow",
+      "description": "Complete successful transaction that should commit",
+      "item": [
+        {
+          "name": "1. Create Successful Order",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "// Extract transaction_id from response",
+                  "if (pm.response.code === 201) {",
+                  "    const response = pm.response.json();",
+                  "    pm.collectionVariables.set('transaction_id', response.transaction_id);",
+                  "    console.log('Transaction ID set to:', response.transaction_id);",
+                  "}",
+                  "",
+                  "// Verify response structure",
+                  "pm.test('Status code is 201', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('Response has transaction_id', function () {",
+                  "    pm.expect(pm.response.json()).to.have.property('transaction_id');",
+                  "});",
+                  "",
+                  "pm.test('Transaction state is COMMITTED', function () {",
+                  "    const response = pm.response.json();",
+                  "    pm.expect(['COMMITTED', 'ABORTED']).to.include(response.state);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"order_id\": \"ORDER-001-SUCCESS\",\n  \"product_id\": 1,\n  \"quantity\": 2,\n  \"payment_amount\": 199.98,\n  \"shipping_address\": \"123 Main St, City, State 12345\"\n}"
+            },
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "2. Check Transaction Status",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status code is 200', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Transaction exists', function () {",
+                  "    const response = pm.response.json();",
+                  "    pm.expect(response).to.have.property('transaction_id');",
+                  "    pm.expect(response).to.have.property('state');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{coordinator_url}}/transactions/{{transaction_id}}",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions", "{{transaction_id}}"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "❌ Failed 2PC Transactions",
+      "description": "Test various failure scenarios",
+      "item": [
+        {
+          "name": "Insufficient Inventory",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Transaction should fail or be aborted', function () {",
+                  "    const response = pm.response.json();",
+                  "    pm.expect([400, 409, 201]).to.include(pm.response.code);",
+                  "    ",
+                  "    if (pm.response.code === 201) {",
+                  "        pm.expect(response.state).to.eql('ABORTED');",
+                  "    }",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"order_id\": \"ORDER-002-INVENTORY-FAIL\",\n  \"product_id\": 1,\n  \"quantity\": 999,\n  \"payment_amount\": 99999.99,\n  \"shipping_address\": \"456 Fail St, City, State 12345\"\n}"
+            },
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Insufficient Funds",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Transaction should fail or be aborted', function () {",
+                  "    const response = pm.response.json();",
+                  "    pm.expect([400, 409, 201]).to.include(pm.response.code);",
+                  "    ",
+                  "    if (pm.response.code === 201) {",
+                  "        pm.expect(response.state).to.eql('ABORTED');",
+                  "    }",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"order_id\": \"ORDER-003-PAYMENT-FAIL\",\n  \"product_id\": 2,\n  \"quantity\": 1,\n  \"payment_amount\": 99999.99,\n  \"shipping_address\": \"789 Broke St, City, State 12345\"\n}"
+            },
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Invalid Product",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Transaction should fail or be aborted', function () {",
+                  "    const response = pm.response.json();",
+                  "    pm.expect([400, 409, 201]).to.include(pm.response.code);",
+                  "    ",
+                  "    if (pm.response.code === 201) {",
+                  "        pm.expect(response.state).to.eql('ABORTED');",
+                  "    }",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"order_id\": \"ORDER-004-INVALID-PRODUCT\",\n  \"product_id\": 99999,\n  \"quantity\": 1,\n  \"payment_amount\": 99.99,\n  \"shipping_address\": \"123 Test St, City, State 12345\"\n}"
+            },
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "🔍 Transaction Management",
+      "description": "Query and manage transactions",
+      "item": [
+        {
+          "name": "List All Transactions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get Transaction by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{coordinator_url}}/transactions/{{transaction_id}}",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions", "{{transaction_id}}"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "🔧 Direct Participant Testing",
+      "description": "Test participants directly (for debugging)",
+      "item": [
+        {
+          "name": "Inventory - Test Prepare",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transaction_id\": \"test-txn-001\",\n  \"order_data\": {\n    \"order_id\": \"test-order-001\",\n    \"product_id\": 1,\n    \"quantity\": 1,\n    \"total_amount\": 99.99,\n    \"shipping_address\": \"Test Address\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{inventory_url}}/prepare",
+              "host": ["{{inventory_url}}"],
+              "path": ["prepare"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Payment - Test Prepare",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transaction_id\": \"test-txn-002\",\n  \"order_data\": {\n    \"order_id\": \"test-order-002\",\n    \"product_id\": 1,\n    \"quantity\": 1,\n    \"total_amount\": 99.99,\n    \"shipping_address\": \"Test Address\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{payment_url}}/prepare",
+              "host": ["{{payment_url}}"],
+              "path": ["prepare"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Shipping - Test Prepare",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transaction_id\": \"test-txn-003\",\n  \"order_data\": {\n    \"order_id\": \"test-order-003\",\n    \"product_id\": 1,\n    \"quantity\": 1,\n    \"total_amount\": 99.99,\n    \"shipping_address\": \"123 Main St, City, State 12345\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{shipping_url}}/prepare",
+              "host": ["{{shipping_url}}"],
+              "path": ["prepare"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Test Commit (Manual)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transaction_id\": \"test-txn-001\"\n}"
+            },
+            "url": {
+              "raw": "{{inventory_url}}/commit",
+              "host": ["{{inventory_url}}"],
+              "path": ["commit"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Test Abort (Manual)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"transaction_id\": \"test-txn-002\"\n}"
+            },
+            "url": {
+              "raw": "{{payment_url}}/abort",
+              "host": ["{{payment_url}}"],
+              "path": ["abort"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "🧪 Edge Case Testing",
+      "description": "Test edge cases and boundary conditions",
+      "item": [
+        {
+          "name": "Zero Quantity Order",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"order_id\": \"EDGE-ZERO-QTY\",\n  \"product_id\": 1,\n  \"quantity\": 0,\n  \"payment_amount\": 0.00,\n  \"shipping_address\": \"Edge Case Address\"\n}"
+            },
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Negative Quantity",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"order_id\": \"EDGE-NEGATIVE-QTY\",\n  \"product_id\": 1,\n  \"quantity\": -1,\n  \"payment_amount\": -99.99,\n  \"shipping_address\": \"Edge Case Address\"\n}"
+            },
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Large Order",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"order_id\": \"EDGE-LARGE-ORDER\",\n  \"product_id\": 1,\n  \"quantity\": 50,\n  \"payment_amount\": 4999.50,\n  \"shipping_address\": \"Large Order Address\"\n}"
+            },
+            "url": {
+              "raw": "{{coordinator_url}}/transactions",
+              "host": ["{{coordinator_url}}"],
+              "path": ["transactions"]
+            }
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}

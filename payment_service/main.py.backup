@@ -1,0 +1,1001 @@
+"""
+Payment Service - FastAPI Application
+
+This is the main FastAPI application for the payment processing service that
+participates in Two-Phase Commit (2PC) transactions as a participant.
+
+Architecture:
+- FastAPI handles HTTP requests and responses
+- PaymentProcessor handles business logic (authorizations, captures, releases)
+- PaymentParticipant handles 2PC protocol interactions
+- Comprehensive logging tracks all payment operations
+
+Key Endpoints:
+- POST /prepare: 2PC prepare phase (create payment authorization, vote YES/NO)
+- POST /commit: 2PC commit phase (capture payment)
+- POST /abort: 2PC abort phase (release authorization)
+- GET /payment-methods: View available payment methods
+- GET /health: Service health check
+
+The payment service creates temporary payment authorizations during 2PC
+transactions to ensure atomic payment processing across distributed services.
+"""
+
+from datetime import datetime
+from typing import List
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+# Import shared models
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from shared.models import PaymentMethod, PrepareRequest, PrepareResponse, CommitAbortRequest, CommitAbortResponse, HealthCheck
+from shared.utils import setup_logging
+
+# Import payment service modules
+from config import PaymentConfig
+from payment import PaymentProcessor
+from participant import PaymentParticipant
+
+
+# === Global Service Instances ===
+# These are the core components of the payment service
+
+# Business logic layer - manages payment methods and authorizations
+payment_processor = PaymentProcessor()
+
+# 2PC protocol layer - handles coordinator interactions
+participant = PaymentParticipant(payment_processor)
+
+
+# === Application Lifecycle Management ===
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Manage application lifecycle events.
+    
+    This function handles startup and shutdown procedures:
+    - Startup: Initialize service, validate configuration, setup cleanup tasks
+    - Shutdown: Cleanup resources and graceful shutdown
+    """
+    # === STARTUP ===
+    logger = setup_logging("payment-app")
+    logger.info("💳 Payment Service starting up...")
+    
+    # Validate configuration
+    config_errors = PaymentConfig.validate_configuration()
+    if config_errors:
+        logger.error(f"Configuration validation failed: {config_errors}")
+        raise RuntimeError(f"Invalid configuration: {config_errors}")
+    
+    logger.info(f"Payment service configured as participant '{PaymentConfig.PARTICIPANT_ID}'")
+    logger.info(f"Managing {len(payment_processor.payment_methods)} payment methods with authorization timeout of {PaymentConfig.AUTHORIZATION_TIMEOUT_MINUTES} minutes")
+    
+    # Start background cleanup task for expired authorizations
+    import asyncio
+    cleanup_task = asyncio.create_task(_periodic_cleanup())
+    
+    logger.info("✅ Payment service ready to participate in 2PC transactions")
+    
+    yield  # Application runs here
+    
+    # === SHUTDOWN ===
+    logger.info("🛑 Payment Service shutting down...")
+    
+    # Cancel cleanup task
+    cleanup_task.cancel()
+    try:
+        await cleanup_task
+    except asyncio.CancelledError:
+        pass
+    
+    # Clean up any remaining authorizations (emergency cleanup)
+    active_authorizations = len(payment_processor.authorizations)
+    if active_authorizations > 0:
+        logger.warning(f"Cleaning up {active_authorizations} active authorizations during shutdown")
+        for transaction_id in list(payment_processor.authorizations.keys()):
+            payment_processor.release_authorization(transaction_id)
+    
+    logger.info("✅ Payment service shutdown completed")
+
+
+async def _periodic_cleanup():
+    """
+    Background task to periodically clean up expired payment authorizations.
+    
+    This prevents resource leaks from authorizations that were never
+    captured or released due to coordinator failures.
+    """
+    import asyncio
+    logger = setup_logging("payment-cleanup")
+    
+    while True:
+        try:
+            # Clean up expired authorizations every 60 seconds
+            await asyncio.sleep(60)
+            
+            cleaned_count = payment_processor.cleanup_expired_authorizations()
+            if cleaned_count > 0:
+                logger.info(f"Cleanup cycle completed: removed {cleaned_count} expired authorizations")
+                
+        except asyncio.CancelledError:
+            logger.info("Cleanup task cancelled")
+            break
+        except Exception as e:
+            logger.error(f"Error in cleanup task: {str(e)}")
+            # Continue running even if cleanup fails
+
+
+# === FastAPI Application Setup ===
+
+app = FastAPI(
+    title="Payment Processing Service",
+    description="""
+    Payment Processing Service with 2PC Transaction Support
+    
+    This service manages payment processing and participates in distributed transactions
+    using the Two-Phase Commit (2PC) protocol. It provides atomic payment operations
+    across multiple services.
+    
+    **Key Features:**
+    - Multiple payment method support
+    - Payment authorization system
+    - 2PC transaction participation
+    - Automatic authorization cleanup
+    - Fraud detection and validation
+    
+    **2PC Protocol Support:**
+    - PREPARE phase: Create payment authorization and vote YES/NO
+    - COMMIT phase: Capture payment authorization (charge customer)
+    - ABORT phase: Release payment authorization (cancel hold)
+    
+    **Business Operations:**
+    - View available payment methods
+    - Monitor active payment authorizations
+    - Track payment utilization and metrics
+    - Payment method management
+    """,
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url="/docs",
+    redoc_url="/redoc"
+)
+
+# Add CORS middleware for development
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# === 2PC Protocol Endpoints ===
+# These endpoints are called by the transaction coordinator during 2PC execution
+
+@app.post("/prepare", 
+          response_model=PrepareResponse,
+          summary="2PC Prepare Phase",
+          description="""
+          Handle PREPARE message from 2PC coordinator.
+          
+          **Process:**
+          1. Validate payment amount and payment method
+          2. Check payment method validity (active, not expired, sufficient funds)
+          3. Run fraud detection checks
+          4. If valid: create payment authorization (temporary hold) and vote YES
+          5. If invalid: vote NO with detailed explanation
+          6. Return vote and detailed message to coordinator
+          
+          **Voting Logic:**
+          - YES: "I can guarantee this payment will succeed if committed"
+          - NO: "I cannot process this payment"
+          
+          **Critical Rule:** 
+          Voting YES is a promise. If we vote YES, we MUST be able to commit when asked.
+          """)
+async def prepare_phase(request: PrepareRequest):
+    """
+    Handle the PREPARE phase of a 2PC transaction.
+    
+    This is where the payment service decides whether it can participate
+    in the transaction by creating a payment authorization (temporary hold).
+    
+    Args:
+        request: PREPARE request from coordinator with transaction details
+        
+    Returns:
+        PrepareResponse with YES/NO vote and explanation
+    """
+    return await participant.handle_prepare(request)
+
+
+@app.post("/commit", 
+          response_model=CommitAbortResponse,
+          summary="2PC Commit Phase",
+          description="""
+          Handle COMMIT message from 2PC coordinator.
+          
+          **Process:**
+          1. Find the payment authorization created during prepare phase
+          2. Capture the authorization (actually charge the customer)
+          3. Remove the authorization (no longer needed)
+          4. Report success/failure to coordinator
+          
+          **Expected Outcome:**
+          Since we voted YES during prepare, commit should always succeed.
+          Commit failure indicates a serious system inconsistency.
+          """)
+async def commit_phase(request: CommitAbortRequest):
+    """
+    Handle the COMMIT phase of a 2PC transaction.
+    
+    This finalizes the payment by capturing the authorization created
+    during the prepare phase, actually charging the customer.
+    
+    Args:
+        request: COMMIT request from coordinator
+        
+    Returns:
+        CommitAbortResponse indicating success/failure
+    """
+    return await participant.handle_commit(request)
+
+
+@app.post("/abort", 
+          response_model=CommitAbortResponse,
+          summary="2PC Abort Phase",
+          description="""
+          Handle ABORT message from 2PC coordinator.
+          
+          **Process:**
+          1. Find the payment authorization created during prepare phase
+          2. Release the authorization without charging the customer
+          3. Free up the payment method for other transactions
+          4. Report completion to coordinator
+          
+          **Note:**
+          Abort is always considered successful, even if cleanup has issues.
+          The transaction is aborted regardless of minor cleanup problems.
+          """)
+async def abort_phase(request: CommitAbortRequest):
+    """
+    Handle the ABORT phase of a 2PC transaction.
+    
+    This releases any payment authorization made during the prepare phase
+    without charging the customer.
+    
+    Args:
+        request: ABORT request from coordinator
+        
+    Returns:
+        CommitAbortResponse indicating completion
+    """
+    return await participant.handle_abort(request)
+
+
+# === Business Logic Endpoints ===
+# These endpoints provide access to payment data and operations
+
+@app.get("/payment-methods", 
+         response_model=List[PaymentMethod],
+         summary="View Payment Methods",
+         description="""
+         Get available payment methods for processing transactions.
+         
+         **Information Provided:**
+         - Payment method details (ID, type, card info)
+         - Current available balance (total - currently authorized)
+         - Payment method status (active/inactive, expired/valid)
+         
+         **Use Cases:**
+         - Display payment options to customers
+         - Validate payment method availability
+         - Monitor payment method utilization
+         
+         **Note:** 
+         Available balance = Total Balance - Currently Authorized Amount
+         This ensures accurate availability during concurrent transactions.
+         """)
+async def get_payment_methods():
+    """
+    Get available payment methods with real-time authorization status.
+    
+    This endpoint shows payment methods with their current available balance,
+    which accounts for any active payment authorizations.
+    
+    Returns:
+        List of payment methods with current availability
+    """
+    payment_methods = []
+    
+    for payment_method in payment_processor.get_all_payment_methods():
+        # Calculate currently authorized amount for this payment method
+        authorized_amount = sum(
+            auth.amount for auth in payment_processor.authorizations.values()
+            if auth.payment_id == payment_method.payment_id
+        )
+        
+        # Calculate available balance
+        available_balance = payment_method.balance - authorized_amount
+        
+        # Create response with available balance
+        # Note: We show available balance instead of total balance for accuracy
+        available_payment_method = PaymentMethod(
+            payment_id=payment_method.payment_id,
+            payment_type=payment_method.payment_type,
+            card_number=payment_method.card_number,
+            card_holder=payment_method.card_holder,
+            expiry_month=payment_method.expiry_month,
+            expiry_year=payment_method.expiry_year,
+            cvv=payment_method.cvv,
+            balance=available_balance,  # This shows available, not total
+            is_active=payment_method.is_active
+        )
+        payment_methods.append(available_payment_method)
+    
+    return payment_methods
+
+
+@app.get("/payment-methods/{payment_id}", 
+         response_model=PaymentMethod,
+         summary="View Specific Payment Method",
+         description="""
+         Get detailed information for a specific payment method.
+         
+         **Information Provided:**
+         - Payment method details (ID, type, card info)
+         - Current available balance
+         - Payment method status
+         """)
+async def get_payment_method_details(payment_id: str):
+    """
+    Get detailed information for a specific payment method.
+    
+    Args:
+        payment_id: Payment method ID to look up
+        
+    Returns:
+        Payment method information with current availability
+        
+    Raises:
+        HTTPException: If payment method not found (404)
+    """
+    payment_method = payment_processor.get_payment_method(payment_id)
+    if not payment_method:
+        raise HTTPException(
+            status_code=404, 
+            detail=f"Payment method {payment_id} not found"
+        )
+    
+    # Calculate currently authorized amount for this payment method
+    authorized_amount = sum(
+        auth.amount for auth in payment_processor.authorizations.values()
+        if auth.payment_id == payment_method.payment_id
+    )
+    
+    # Calculate available balance
+    available_balance = payment_method.balance - authorized_amount
+    
+    return PaymentMethod(
+        payment_id=payment_method.payment_id,
+        payment_type=payment_method.payment_type,
+        card_number=payment_method.card_number,
+        card_holder=payment_method.card_holder,
+        expiry_month=payment_method.expiry_month,
+        expiry_year=payment_method.expiry_year,
+        cvv=payment_method.cvv,
+        balance=available_balance,
+        is_active=payment_method.is_active
+    )
+
+
+@app.get("/authorizations",
+         summary="View Active Authorizations",
+         description="""
+         Get list of currently active payment authorizations.
+         
+         **Use Cases:**
+         - Monitor ongoing 2PC transactions
+         - Debug authorization issues
+         - Track payment utilization
+         - System administration
+         
+         **Information Provided:**
+         - Transaction IDs and payment authorizations
+         - Authorization timestamps and expiration times
+         - Current authorization status
+         """)
+async def get_active_authorizations():
+    """
+    Get information about currently active payment authorizations.
+    
+    This endpoint is useful for monitoring, debugging, and understanding
+    the current state of payment authorizations during 2PC transactions.
+    
+    Returns:
+        Dictionary with authorization details and summary statistics
+    """
+    payment_summary = payment_processor.get_payment_summary()
+    
+    return {
+        "active_authorizations": payment_summary["active_authorizations"],
+        "summary": {
+            "total_active_authorizations": len(payment_summary["active_authorizations"]),
+            "total_authorized_amount": payment_summary["service_status"]["total_authorized_amount"],
+            "authorization_timeout_minutes": PaymentConfig.AUTHORIZATION_TIMEOUT_MINUTES
+        }
+    }
+
+
+@app.get("/payment-summary",
+         summary="Payment Summary Report",
+         description="""
+         Get comprehensive payment summary with utilization metrics.
+         
+         **Information Provided:**
+         - Overall payment statistics
+         - Per-payment-method utilization rates
+         - Active authorization details
+         - Historical transaction data
+         
+         **Use Cases:**
+         - Payment monitoring and reporting
+         - Capacity planning
+         - Performance analysis
+         - System health monitoring
+         """)
+async def get_payment_summary():
+    """
+    Get comprehensive payment summary and metrics.
+    
+    This endpoint provides detailed insights into payment utilization,
+    authorization patterns, and overall system health.
+    
+    Returns:
+        Detailed payment summary with metrics and analysis
+    """
+    return payment_processor.get_payment_summary()
+
+
+@app.post("/payment-methods/{payment_id}/add-funds")
+async def add_funds_to_payment_method(payment_id: str, amount: float):
+    """
+    Add funds to a payment method (for demo/testing purposes).
+    
+    In a production system, this would typically be done through
+    the actual payment processor or bank integration.
+    
+    Args:
+        payment_id: Payment method to add funds to
+        amount: Amount to add
+        
+    Returns:
+        Updated payment method information
+    """
+    payment_method = payment_processor.get_payment_method(payment_id)
+    if not payment_method:
+        raise HTTPException(
+            status_code=404, 
+            detail=f"Payment method {payment_id} not found"
+        )
+    
+    if amount <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Amount must be positive"
+        )
+    
+    # Add to balance
+    old_balance = payment_method.balance
+    payment_method.balance += amount
+    
+    logger = setup_logging("payment-funds")
+    logger.info(f"Added funds to payment method {payment_id}: {PaymentConfig.format_currency(old_balance)} → {PaymentConfig.format_currency(payment_method.balance)} (+{PaymentConfig.format_currency(amount)})")
+    
+    # Calculate authorized amount
+    authorized_amount = sum(
+        auth.amount for auth in payment_processor.authorizations.values()
+        if auth.payment_id == payment_method.payment_id
+    )
+    
+    return {
+        "message": f"Added {PaymentConfig.format_currency(amount)} to {payment_method.card_holder}'s {payment_method.payment_type}",
+        "old_balance": old_balance,
+        "new_balance": payment_method.balance,
+        "authorized_amount": authorized_amount,
+        "available_balance": payment_method.balance - authorized_amount
+    }
+
+
+@app.get("/participant-status",
+         summary="Participant Status",
+         description="""
+         Get current status of this 2PC participant.
+         
+         **Information Provided:**
+         - Participant configuration
+         - Service health status
+         - Current operational metrics
+         - Payment summary
+         """)
+async def get_participant_status():
+    """
+    Get comprehensive status information for this 2PC participant.
+    
+    This endpoint provides insight into the service's configuration,
+    health, and current operational state.
+    
+    Returns:
+        Detailed participant status information
+    """
+    return participant.get_participant_status()
+
+
+@app.get("/health", 
+         response_model=HealthCheck,
+         summary="Health Check",
+         description="""
+         Service health check endpoint.
+         
+         **Health Indicators:**
+         - Service is running and responding
+         - Configuration is valid
+         - Business logic is operational
+         - 2PC participant is ready
+         """)
+async def health_check():
+    """
+    Perform health check and return service status.
+    
+    This endpoint is used by monitoring systems, load balancers,
+    and the coordinator to verify service health.
+    
+    Returns:
+        HealthCheck object with service status
+    """
+    return HealthCheck(
+        service="payment",
+        status="healthy",
+        timestamp=datetime.now(),
+        version="1.0.0"
+    )
+
+
+# === Application Entry Point ===
+
+if __name__ == "__main__":
+    """
+    Run the payment service directly (for development).
+    
+    In production, this would typically be run using uvicorn or similar
+    ASGI server with proper configuration.
+    """
+    import uvicorn
+    
+    print("💳 Starting Payment Processing Service...")
+    print(f"📡 Service will be available at http://localhost:{PaymentConfig.SERVICE_PORT}")
+    print(f"📚 API documentation at http://localhost:{PaymentConfig.SERVICE_PORT}/docs")
+    print(f"🔗 2PC Participant ID: {PaymentConfig.PARTICIPANT_ID}")
+    
+    uvicorn.run(
+        app, 
+        host="0.0.0.0", 
+        port=PaymentConfig.SERVICE_PORT,
+        log_level="info"
+    )
+
+from datetime import datetime, timedelta
+from typing import Dict, Optional, List
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+
+# Import shared models and utilities
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from shared.models import (
+    PaymentMethod, PrepareRequest, PrepareResponse, 
+    CommitAbortRequest, CommitAbortResponse, Vote, HealthCheck, Config
+)
+from shared.utils import setup_logging, TransactionLogger, format_currency
+
+
+class PaymentAuthorization:
+    """Represents a payment pre-authorization."""
+    
+    def __init__(self, transaction_id: str, payment_id: str, amount: float):
+        self.transaction_id = transaction_id
+        self.payment_id = payment_id
+        self.amount = amount
+        self.authorized_at = datetime.now()
+        self.expires_at = datetime.now() + timedelta(minutes=10)  # 10 minute expiry
+
+
+class PaymentProcessor:
+    """Manages payment processing and authorizations."""
+    
+    def __init__(self):
+        self.logger = setup_logging("payment")
+        
+        # Sample payment methods (in real system, would be external payment gateway)
+        self.payment_methods: Dict[str, PaymentMethod] = {
+            "card-001": PaymentMethod(
+                payment_id="card-001",
+                card_number="****1234",
+                expiry="12/25",
+                balance=1500.00
+            ),
+            "card-002": PaymentMethod(
+                payment_id="card-002",
+                card_number="****5678",
+                expiry="06/26",
+                balance=250.00
+            ),
+            "card-003": PaymentMethod(
+                payment_id="card-003",
+                card_number="****9999",
+                expiry="03/24",
+                balance=50.00  # Low balance card
+            ),
+        }
+        
+        # Default payment method for demo
+        self.default_payment_id = "card-001"
+        
+        # Active authorizations (transaction_id -> authorization)
+        self.authorizations: Dict[str, PaymentAuthorization] = {}
+        
+        self.logger.info(f"Payment service initialized with {len(self.payment_methods)} payment methods")
+    
+    def get_payment_method(self, payment_id: str = None) -> Optional[PaymentMethod]:
+        """Get payment method by ID, or default if None."""
+        if payment_id is None:
+            payment_id = self.default_payment_id
+        return self.payment_methods.get(payment_id)
+    
+    def can_authorize(self, amount: float, payment_id: str = None) -> tuple[bool, str]:
+        """
+        Check if we can authorize the payment.
+        
+        Returns:
+            (can_authorize, reason)
+        """
+        payment_method = self.get_payment_method(payment_id)
+        
+        if not payment_method:
+            return False, f"Payment method {payment_id} not found"
+        
+        if payment_method.balance < amount:
+            return False, f"Insufficient funds: available {format_currency(payment_method.balance)}, need {format_currency(amount)}"
+        
+        return True, "Payment can be authorized"
+    
+    def create_authorization(self, transaction_id: str, amount: float, payment_id: str = None) -> tuple[bool, str]:
+        """
+        Create a payment authorization for the 2PC prepare phase.
+        
+        Args:
+            transaction_id: Transaction ID
+            amount: Amount to authorize
+            payment_id: Payment method ID (optional, uses default)
+            
+        Returns:
+            (success, message)
+        """
+        can_auth, reason = self.can_authorize(amount, payment_id)
+        if not can_auth:
+            return False, reason
+        
+        payment_method = self.get_payment_method(payment_id)
+        
+        # Create authorization
+        authorization = PaymentAuthorization(
+            transaction_id=transaction_id,
+            payment_id=payment_method.payment_id,
+            amount=amount
+        )
+        
+        self.authorizations[transaction_id] = authorization
+        
+        self.logger.info(
+            f"Created payment authorization: TXN-{transaction_id[-8:]} | "
+            f"Amount {format_currency(amount)} | "
+            f"Card {payment_method.card_number}"
+        )
+        
+        return True, f"Authorized {format_currency(amount)} on card {payment_method.card_number}"
+    
+    def capture_payment(self, transaction_id: str) -> tuple[bool, str]:
+        """
+        Capture a pre-authorized payment (reduce actual balance).
+        
+        Args:
+            transaction_id: Transaction ID
+            
+        Returns:
+            (success, message)
+        """
+        authorization = self.authorizations.get(transaction_id)
+        if not authorization:
+            return False, f"No authorization found for transaction {transaction_id}"
+        
+        payment_method = self.payment_methods.get(authorization.payment_id)
+        if not payment_method:
+            return False, f"Payment method {authorization.payment_id} not found"
+        
+        # Capture payment (reduce balance)
+        if payment_method.balance >= authorization.amount:
+            payment_method.balance -= authorization.amount
+            
+            self.logger.info(
+                f"Captured payment: TXN-{transaction_id[-8:]} | "
+                f"Amount {format_currency(authorization.amount)} | "
+                f"Card {payment_method.card_number} | "
+                f"New balance: {format_currency(payment_method.balance)}"
+            )
+            
+            # Remove authorization
+            del self.authorizations[transaction_id]
+            return True, f"Payment captured: {format_currency(authorization.amount)}"
+        else:
+            return False, f"Insufficient funds during capture: need {format_currency(authorization.amount)}, available {format_currency(payment_method.balance)}"
+    
+    def release_authorization(self, transaction_id: str) -> tuple[bool, str]:
+        """
+        Release a payment authorization (no charge).
+        
+        Args:
+            transaction_id: Transaction ID
+            
+        Returns:
+            (success, message)
+        """
+        authorization = self.authorizations.get(transaction_id)
+        if not authorization:
+            return True, f"No authorization found for transaction {transaction_id} (already released?)"
+        
+        self.logger.info(
+            f"Released payment authorization: TXN-{transaction_id[-8:]} | "
+            f"Amount {format_currency(authorization.amount)}"
+        )
+        
+        # Simply remove authorization (balance wasn't actually reduced yet)
+        del self.authorizations[transaction_id]
+        return True, f"Authorization released: {format_currency(authorization.amount)}"
+
+
+class PaymentParticipant:
+    """2PC Participant implementation for Payment Service."""
+    
+    def __init__(self, payment_processor: PaymentProcessor):
+        self.payment = payment_processor
+        self.logger = setup_logging("payment-2pc")
+    
+    async def handle_prepare(self, request: PrepareRequest) -> PrepareResponse:
+        """
+        Handle PREPARE phase of 2PC protocol.
+        
+        Vote YES if we can authorize the payment, NO otherwise.
+        """
+        tx_logger = TransactionLogger("payment", request.transaction_id)
+        tx_data = request.transaction_data
+        
+        try:
+            amount = tx_data.payment_amount
+            
+            # Try to create payment authorization
+            success, message = self.payment.create_authorization(
+                request.transaction_id, 
+                amount
+            )
+            
+            if success:
+                vote = Vote.YES
+                tx_logger.log_phase_end("PREPARE", "VOTE_YES", {"amount": amount})
+            else:
+                vote = Vote.NO
+                tx_logger.log_phase_end("PREPARE", "VOTE_NO", {"reason": message})
+            
+            return PrepareResponse(
+                transaction_id=request.transaction_id,
+                participant_id="payment",
+                vote=vote,
+                message=message,
+                timestamp=datetime.now()
+            )
+            
+        except Exception as e:
+            error_msg = f"Error during prepare phase: {str(e)}"
+            tx_logger.log_error(error_msg, "PREPARE")
+            
+            return PrepareResponse(
+                transaction_id=request.transaction_id,
+                participant_id="payment",
+                vote=Vote.NO,
+                message=error_msg,
+                timestamp=datetime.now()
+            )
+    
+    async def handle_commit(self, request: CommitAbortRequest) -> CommitAbortResponse:
+        """
+        Handle COMMIT phase of 2PC protocol.
+        
+        Capture the pre-authorized payment.
+        """
+        tx_logger = TransactionLogger("payment", request.transaction_id)
+        
+        try:
+            success, message = self.payment.capture_payment(request.transaction_id)
+            
+            if success:
+                tx_logger.log_phase_end("COMMIT", "SUCCESS")
+            else:
+                tx_logger.log_phase_end("COMMIT", "FAILURE")
+            
+            return CommitAbortResponse(
+                transaction_id=request.transaction_id,
+                participant_id="payment",
+                success=success,
+                message=message,
+                timestamp=datetime.now()
+            )
+            
+        except Exception as e:
+            error_msg = f"Error during commit phase: {str(e)}"
+            tx_logger.log_error(error_msg, "COMMIT")
+            
+            return CommitAbortResponse(
+                transaction_id=request.transaction_id,
+                participant_id="payment",
+                success=False,
+                message=error_msg,
+                timestamp=datetime.now()
+            )
+    
+    async def handle_abort(self, request: CommitAbortRequest) -> CommitAbortResponse:
+        """
+        Handle ABORT phase of 2PC protocol.
+        
+        Release the payment authorization.
+        """
+        tx_logger = TransactionLogger("payment", request.transaction_id)
+        
+        try:
+            success, message = self.payment.release_authorization(request.transaction_id)
+            
+            tx_logger.log_phase_end("ABORT", "SUCCESS")
+            
+            return CommitAbortResponse(
+                transaction_id=request.transaction_id,
+                participant_id="payment",
+                success=success,
+                message=message,
+                timestamp=datetime.now()
+            )
+            
+        except Exception as e:
+            error_msg = f"Error during abort phase: {str(e)}"
+            tx_logger.log_error(error_msg, "ABORT")
+            
+            return CommitAbortResponse(
+                transaction_id=request.transaction_id,
+                participant_id="payment",
+                success=False,
+                message=error_msg,
+                timestamp=datetime.now()
+            )
+
+
+# Global instances
+payment_processor = PaymentProcessor()
+participant = PaymentParticipant(payment_processor)
+
+
+# FastAPI app setup
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    payment_processor.logger.info("Payment Service starting up")
+    yield
+    # Shutdown
+    payment_processor.logger.info("Payment Service shutting down")
+
+
+app = FastAPI(
+    title="Payment Service",
+    description="Processes payments and participates in 2PC transactions",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+
+# === 2PC Participant Endpoints ===
+
+@app.post("/prepare", response_model=PrepareResponse)
+async def prepare(request: PrepareRequest):
+    """2PC PREPARE phase endpoint."""
+    return await participant.handle_prepare(request)
+
+
+@app.post("/commit", response_model=CommitAbortResponse)
+async def commit(request: CommitAbortRequest):
+    """2PC COMMIT phase endpoint."""
+    return await participant.handle_commit(request)
+
+
+@app.post("/abort", response_model=CommitAbortResponse)
+async def abort(request: CommitAbortRequest):
+    """2PC ABORT phase endpoint."""
+    return await participant.handle_abort(request)
+
+
+# === Business Logic Endpoints ===
+
+@app.get("/payments", response_model=List[PaymentMethod])
+async def list_payment_methods():
+    """List all available payment methods."""
+    return list(payment_processor.payment_methods.values())
+
+
+@app.get("/payments/{payment_id}", response_model=PaymentMethod)
+async def get_payment_method(payment_id: str):
+    """Get specific payment method details."""
+    payment_method = payment_processor.get_payment_method(payment_id)
+    if not payment_method:
+        raise HTTPException(status_code=404, detail=f"Payment method {payment_id} not found")
+    
+    return payment_method
+
+
+@app.get("/authorizations")
+async def list_authorizations():
+    """List active payment authorizations (for debugging)."""
+    return {
+        tx_id: {
+            "payment_id": auth.payment_id,
+            "amount": auth.amount,
+            "authorized_at": auth.authorized_at.isoformat(),
+            "expires_at": auth.expires_at.isoformat()
+        }
+        for tx_id, auth in payment_processor.authorizations.items()
+    }
+
+
+@app.post("/payments/{payment_id}/balance")
+async def add_balance(payment_id: str, amount: float):
+    """Add balance to a payment method (for demo purposes)."""
+    payment_method = payment_processor.get_payment_method(payment_id)
+    if not payment_method:
+        raise HTTPException(status_code=404, detail=f"Payment method {payment_id} not found")
+    
+    payment_method.balance += amount
+    payment_processor.logger.info(f"Added {format_currency(amount)} to {payment_method.card_number}, new balance: {format_currency(payment_method.balance)}")
+    
+    return {
+        "message": f"Added {format_currency(amount)} to card {payment_method.card_number}",
+        "new_balance": payment_method.balance
+    }
+
+
+@app.get("/health", response_model=HealthCheck)
+async def health_check():
+    """Health check endpoint."""
+    return HealthCheck(
+        service="payment",
+        status="healthy",
+        timestamp=datetime.now()
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=Config.PAYMENT_PORT)
